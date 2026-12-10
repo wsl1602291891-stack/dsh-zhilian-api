@@ -52,17 +52,17 @@ const STATE_TTL_MS = 10 * 60 * 1000
 const CATALOG_TTL_MS = 10 * 60 * 1000
 const SETTINGS_VERSION = 1
 
-/** Footer entries: the user's own site, in the order the page shows them. */
+/** Footer entries: the user's own site, in the order the page shows them.
+ *  2026-12-09: trimmed to the live pages only (audio/motion/write/tryon/forum
+ *  are gone from the site); /apps/ is the entry the settings page itself
+ *  recommends, so it leads. */
 const ENTRIES = [
+  { label: '智连应用市场', path: '/apps/', note: '插件上架与安装' },
   { label: '充值中心', path: '/wallet', note: '余额与兑换码' },
   { label: '模型广场', path: '/pricing', note: '模型与价格' },
   { label: '生图画布', path: '/image/', note: '出图与改图' },
   { label: '视频工作台', path: '/video/', note: '按秒计费视频' },
-  { label: '音频工作站', path: '/audio/', note: 'TTS 与配音' },
   { label: '无限画布', path: '/huabu/', note: '画布与提示词' },
-  { label: '动效工坊', path: '/motion/', note: '推理模型出片' },
-  { label: '试衣间', path: '/tryon/', note: '服装上身预览' },
-  { label: '写作工坊', path: '/write/', note: '长文写作' },
   { label: '主站首页', path: '/', note: '控制台与令牌' }
 ]
 

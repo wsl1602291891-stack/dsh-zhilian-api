@@ -877,11 +877,12 @@ window.__ModuleLoader__.load({
       )
     }
 
-    /** Small nav glyph for the settings sidebar. */
-    function NavIcon() {
+    /** Small nav glyph for the settings sidebar and the sidebar panel row. */
+    function NavIcon(props) {
+      const size = typeof props?.size === 'number' ? props.size : 16
       return h(
         'svg',
-        { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', 'aria-hidden': 'true' },
+        { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', 'aria-hidden': 'true' },
         h('path', {
           d: 'M9 7V5a3 3 0 0 1 6 0v2M7 7h10a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2Zm2 5h6',
           stroke: 'currentColor',
@@ -891,6 +892,20 @@ window.__ModuleLoader__.load({
         })
       )
     }
+
+    // ── 侧栏入口（插件市场下方）+ 主面板 ────────────────────────────────────
+    // 设置页里的同一套界面挂到侧栏面板行：插件市场行 order=1，智连API 放它下面（1.5）。
+    // 行的 id 对应 main 面板 key，点击由侧栏接管（selectPanel），内容渲染在主列。
+    const PANEL_ID = 'zhilian-api'
+    const PANEL_ORDER = 1.5
+
+    /** 主列里的智连API 页面：整页可滚动，内容与设置页一致。 */
+    function PanelPage({ runtime }) {
+      return h('div', { style: { height: '100%', overflowY: 'auto', padding: '24px 28px' } },
+        h(Section, { runtime })
+      )
+    }
+
 
     return {
       /** Pure helpers, exported for the plugin's own tests. */
@@ -913,6 +928,30 @@ window.__ModuleLoader__.load({
             ),
           'dsh-zhilian-api: settings section'
         )
+        try {
+          ctx.effect(
+            () =>
+              ctx.slots.inject('main', () =>
+                ctx.slots.register(
+                  { name: 'main', key: PANEL_ID },
+                  () => h(PanelPage, { runtime })
+                )
+              ),
+            'dsh-zhilian-api: main panel'
+          )
+          ctx.effect(
+            () =>
+              ctx.slots.inject('sidebar.panellist', () =>
+                ctx.slots.register(
+                  { name: 'sidebar.panellist', id: PANEL_ID, order: PANEL_ORDER, label: () => '智连API' },
+                  (owner) => h(NavIcon, { size: owner?.size })
+                )
+              ),
+            'dsh-zhilian-api: sidebar panel row'
+          )
+        } catch {
+          /* hosts without the main/panellist slots keep the settings page only */
+        }
         try {
           ctx.effect(
             () =>

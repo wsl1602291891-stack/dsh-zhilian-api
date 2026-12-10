@@ -1,6 +1,6 @@
 # 智连API（dsh-zhilian-api）
 
-在 DSH 设置里新增「智连API」页：一键授权 `api.888425.xyz` 账号，按分组创建/复用专用 Key，并把模型按协议家族注册成 DSH 提供方路由。
+在 DSH 里新增「智连API」界面（左侧栏「插件市场」下方一行，点开在主列打开；没有面板插槽的宿主回落为设置页分区）：一键授权 `api.888425.xyz` 账号，按分组创建/复用专用 Key，并把模型按协议家族注册成 DSH 提供方路由。
 
 ## 它做什么
 
@@ -18,7 +18,7 @@ dsh plugin add wsl1602291891-stack/dsh-zhilian-api
 | 协议路由 | 按模型名分族：`gpt/o*/chatgpt/codex` → `openai-responses`；`claude/anthropic` → `anthropic-messages`；其余 → `openai-completions` |
 | 模型目录 | 读 `/api/pricing`，过滤生图/视频/音频模型与非文本端点，按账户可用分组切分 |
 | 余额与用量 | `/api/user/self` 账户余额；`/api/usage/token/` 每把 Key 的可用/已用 |
-| 功能入口 | 页底直达充值、模型广场、生图画布、视频、音频、画布、动效、试衣间、写作、主站 |
+| 功能入口 | 页底直达智连应用市场、充值中心、模型广场、生图画布、视频工作台、无限画布、主站首页 |
 
 ## 获取与安装
 
