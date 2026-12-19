@@ -45,7 +45,9 @@ const VERSION = (() => {
 /** The harness web server is the only hard dependency; credentials are probed. */
 export const inject = ['webServer']
 
-const SITE = 'https://api.888425.xyz'
+// Direct origin with the 三网-optimised route; the `api.` host sits behind a CDN
+// that is slower from mainland China. All plugin traffic goes here.
+const SITE = 'https://si.888425.xyz'
 const API_PREFIX = '/plugins/dsh-zhilian-api'
 const TOKEN_NAME = 'DSH 桌面 / DeepSeek Harness'
 const STATE_TTL_MS = 10 * 60 * 1000

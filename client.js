@@ -642,7 +642,7 @@ window.__ModuleLoader__.load({
                 {
                   type: 'button',
                   style: S.button,
-                  onClick: () => openPage(runtime, `${data?.site || 'https://api.888425.xyz'}/wallet`)
+                  onClick: () => openPage(runtime, `${data?.site || 'https://si.888425.xyz'}/wallet`)
                 },
                 '去充值'
               )
