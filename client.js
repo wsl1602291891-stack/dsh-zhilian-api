@@ -104,6 +104,119 @@ window.__ModuleLoader__.load({
       footer: { fontSize: '11px', lineHeight: '18px', color: 'var(--dsw-alias-label-tertiary, #666)' }
     }
 
+    // ── self-update ──────────────────────────────────────────────────────────
+    // The Host reads the site's version manifest (about once a day); this side
+    // shows its answer and asks the Host to install when the user says so.
+    const UPDATE = {
+      state: null,   // last answer from /update/state
+      busy: false,   // an install request is in flight
+      error: '',     // why the last install attempt failed
+      notice: '',    // set once the newer build is installed
+      open: false    // whether the confirm dialog is showing
+    }
+
+    /** The sidebar row label: the plugin name, plus a marker when an update is on offer. */
+    function panelLabel() {
+      const base = '智连API'
+      return UPDATE.state?.available === true ? `${base} · 新版本` : base
+    }
+
+    async function readUpdateState() {
+      try {
+        const response = await fetch(`${API}/update/state`, { cache: 'no-store' })
+        if (!response.ok) return
+        UPDATE.state = await response.json()
+      } catch {
+        /* the Host is unavailable; the next read decides */
+      }
+    }
+
+    async function runUpdate() {
+      if (UPDATE.busy) return
+      UPDATE.busy = true
+      UPDATE.error = ''
+      try {
+        const response = await fetch(`${API}/update/install`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: '{}'
+        })
+        const data = await response.json().catch(() => ({}))
+        if (!response.ok || data.ok !== true) {
+          UPDATE.error = String(data.error ?? `HTTP ${response.status}`)
+        } else {
+          UPDATE.notice = '新版本已安装，重启 DSH 后生效'
+          UPDATE.state = { ...(UPDATE.state ?? {}), available: false }
+        }
+      } catch (error) {
+        UPDATE.error = String(error?.message ?? error)
+      } finally {
+        UPDATE.busy = false
+        store.set({ update: { ...UPDATE } })
+      }
+    }
+
+    /** Small tag beside the page title: the installed version, or a red "new version" marker. */
+    const UpdateTag = () => {
+      const state = UPDATE.state
+      if (state === null) return null
+      if (state.available === true) {
+        return h('span', {
+          title: `有新版本 v${state.latest}`,
+          onClick: () => store.set({ update: { ...UPDATE, open: true } }),
+          style: {
+            display: 'inline-flex', alignItems: 'center', padding: '0 8px', borderRadius: '999px', cursor: 'pointer',
+            fontSize: '11px', lineHeight: '18px', fontWeight: 600, whiteSpace: 'nowrap', letterSpacing: '0.02em',
+            color: '#ffffff', background: '#e5484d'
+          }
+        }, `新版本 v${state.latest}`)
+      }
+      const version = typeof state.version === 'string' && state.version !== 'unknown' ? state.version : ''
+      return version === '' ? null : h('span', {
+        style: {
+          display: 'inline-flex', padding: '0 6px', borderRadius: '999px', fontSize: '11px', lineHeight: '18px',
+          color: 'var(--dsw-alias-label-tertiary, #888)', background: 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,.12))'
+        }
+      }, `v${version}`)
+    }
+
+    /** Confirm dialog: update now or later. */
+    const UpdateDialog = () => {
+      const state = UPDATE.state
+      if (state === null || state.available !== true) return null
+      const view = store.getSnapshot().update ?? UPDATE
+      if (view.open !== true) return null
+      return h('div', {
+        role: 'dialog', 'aria-modal': 'true', 'aria-label': '更新插件',
+        style: { position: 'fixed', inset: 0, zIndex: 1300, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(0,0,0,.35)' },
+        onClick: () => store.set({ update: { ...UPDATE, open: false } })
+      }, h('div', {
+        style: {
+          width: 'min(440px, calc(100vw - 40px))', padding: '20px 22px', borderRadius: '14px',
+          background: 'var(--dsw-alias-bg-layer-1, #26262a)', color: 'var(--dsw-alias-label-primary, #eaeaea)',
+          border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.3))', display: 'flex', flexDirection: 'column', gap: '12px'
+        },
+        onClick: (event) => event.stopPropagation()
+      },
+        h('div', { style: { fontSize: '16px', fontWeight: 600 } }, '发现新版本'),
+        h('div', { style: { fontSize: '13px', lineHeight: '20px' } },
+          `当前 v${state.version}，可以更新到 v${state.latest}。更新由 DSH 的插件管理器安装，完成后需要重启 DSH 才能生效。`),
+        UPDATE.busy ? h('div', { style: { fontSize: '13px', lineHeight: '20px', color: 'var(--dsw-alias-label-tertiary, #888)' } }, '正在安装，请稍候…') : null,
+        UPDATE.error === '' ? null : h('div', { style: { fontSize: '13px', lineHeight: '20px', color: '#ff6b6b' } }, `更新失败：${UPDATE.error}`),
+        h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '6px' } },
+          h('button', {
+            type: 'button', disabled: UPDATE.busy,
+            onClick: () => store.set({ update: { ...UPDATE, open: false } }),
+            style: S.button
+          }, '稍后'),
+          h('button', {
+            type: 'button', disabled: UPDATE.busy, onClick: runUpdate,
+            style: S.primary
+          }, UPDATE.busy ? '安装中…' : '立即更新')
+        )
+      ))
+    }
+
     // ── module-level store (survives remounts during streaming) ─────────────
     const INITIAL = {
       loading: true,
@@ -121,7 +234,8 @@ window.__ModuleLoader__.load({
       // Success summary shown after an import; closes itself after 3 seconds.
       modal: null,
       busy: null,
-      notice: null
+      notice: null,
+      update: null
     }
     let snapshot = INITIAL
     const listeners = new Set()
@@ -465,6 +579,15 @@ window.__ModuleLoader__.load({
         void reload()
       }, [])
 
+      // Self-update: read once on mount, then every 10 minutes while the page is open.
+      useEffect(() => {
+        void readUpdateState().then(() => store.set({ update: { ...UPDATE } }))
+        const timer = setInterval(() => {
+          void readUpdateState().then(() => store.set({ update: { ...UPDATE } }))
+        }, 10 * 60 * 1000)
+        return () => clearInterval(timer)
+      }, [])
+
       const data = state.data
       const selection = state.selection
       const setSelection = useCallback((updater) => {
@@ -500,6 +623,7 @@ window.__ModuleLoader__.load({
           'div',
           { style: S.titleRow },
           h('h2', { style: S.title }, '智连API'),
+          h(UpdateTag),
           h('span', { style: S.pill(data?.authorized === true) }, data?.authorized ? '账号已连接' : '未授权'),
           h(
             'span',
@@ -584,6 +708,8 @@ window.__ModuleLoader__.load({
         state.notice
           ? h('p', { style: S.notice(state.notice.kind) }, state.notice.text)
           : null,
+        h(UpdateDialog),
+        UPDATE.notice === '' ? null : h('p', { style: S.notice('info') }, UPDATE.notice),
         state.error ? h('p', { style: S.notice('error') }, state.error) : null,
 
         // ── account / authorization ───────────────────────────────────────
@@ -642,7 +768,7 @@ window.__ModuleLoader__.load({
                 {
                   type: 'button',
                   style: S.button,
-                  onClick: () => openPage(runtime, `${data?.site || 'https://si.888425.xyz'}/wallet`)
+                  onClick: () => openPage(runtime, `${data?.site || 'https://si.zlink.win'}/wallet`)
                 },
                 '去充值'
               )
@@ -939,14 +1065,27 @@ window.__ModuleLoader__.load({
               ),
             'dsh-zhilian-api: main panel'
           )
+          // The sidebar re-reads a row's label only when the slot is re-registered, so
+          // re-register whenever the update state (and with it the label) changes.
           ctx.effect(
             () =>
-              ctx.slots.inject('sidebar.panellist', () =>
-                ctx.slots.register(
-                  { name: 'sidebar.panellist', id: PANEL_ID, order: PANEL_ORDER, label: () => '智连API' },
+              ctx.slots.inject('sidebar.panellist', () => {
+                let unregister = ctx.slots.register(
+                  { name: 'sidebar.panellist', id: PANEL_ID, order: PANEL_ORDER, label: panelLabel },
                   (owner) => h(NavIcon, { size: owner?.size })
                 )
-              ),
+                const resubscribe = store.subscribe(() => {
+                  unregister()
+                  unregister = ctx.slots.register(
+                    { name: 'sidebar.panellist', id: PANEL_ID, order: PANEL_ORDER, label: panelLabel },
+                    (owner) => h(NavIcon, { size: owner?.size })
+                  )
+                })
+                return () => {
+                  resubscribe()
+                  unregister()
+                }
+              }),
             'dsh-zhilian-api: sidebar panel row'
           )
         } catch {

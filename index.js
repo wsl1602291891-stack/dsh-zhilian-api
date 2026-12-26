@@ -29,6 +29,7 @@ import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createUpdater } from './updater.js'
 
 export const name = 'dsh-zhilian-api'
 
@@ -45,9 +46,14 @@ const VERSION = (() => {
 /** The harness web server is the only hard dependency; credentials are probed. */
 export const inject = ['webServer']
 
-// Direct origin with the 三网-optimised route; the `api.` host sits behind a CDN
-// that is slower from mainland China. All plugin traffic goes here.
-const SITE = 'https://si.888425.xyz'
+// Three-network-optimised route first; the previous host stays as a fallback so
+// an install keeps working if the newer name is not resolvable yet. All plugin
+// traffic goes through these, never the CDN-fronted `api.` host.
+const SITES = ['https://si.zlink.win', 'https://si.888425.xyz']
+/** The route currently preferred; moved to the next host when one fails to connect. */
+let siteIndex = 0
+const SITE = SITES[0]
+const SITE_ORIGINS = SITES
 const API_PREFIX = '/plugins/dsh-zhilian-api'
 const TOKEN_NAME = 'DSH 桌面 / DeepSeek Harness'
 const STATE_TTL_MS = 10 * 60 * 1000
@@ -202,6 +208,31 @@ function openExternal(url) {
 
 // ── site API requests ────────────────────────────────────────────────────────
 
+/**
+ * Fetch from the preferred host; on a connection-level failure (DNS, TLS, reset,
+ * timeout, 5xx) move to the other host and retry once. An HTTP 4xx is a real
+ * answer from the site and is returned as-is.
+ */
+async function siteFetch(path, init = {}, timeoutMs = 25000) {
+  const hosts = [SITES[siteIndex], ...SITES.filter((_, i) => i !== siteIndex)]
+  let lastError
+  for (const [attempt, host] of hosts.entries()) {
+    try {
+      const response = await fetch(`${host}${path}`, {
+        ...init,
+        cache: 'no-store',
+        signal: AbortSignal.timeout(timeoutMs)
+      })
+      if (response.status >= 500 && attempt === 0) throw new Error(`HTTP ${response.status}`)
+      if (attempt === 1) siteIndex = SITES.indexOf(host)
+      return response
+    } catch (error) {
+      lastError = error
+    }
+  }
+  throw lastError
+}
+
 /** One JSON request against the site; throws with the site's own message. */
 async function siteApi(path, options = {}) {
   const { token, key, method = 'GET', body } = options
@@ -209,12 +240,10 @@ async function siteApi(path, options = {}) {
   if (token) headers.authorization = `Bearer ${token}`
   if (key) headers.authorization = `Bearer ${key}`
   if (body !== undefined) headers['content-type'] = 'application/json'
-  const response = await fetch(`${SITE}${path}`, {
+  const response = await siteFetch(path, {
     method,
     headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-    cache: 'no-store',
-    signal: AbortSignal.timeout(25000)
+    body: body === undefined ? undefined : JSON.stringify(body)
   })
   let data = null
   try {
@@ -472,10 +501,7 @@ export function apply(ctx) {
 
   const refreshMoney = async () => {
     try {
-      const response = await fetch(`${SITE}/api/status`, {
-        cache: 'no-store',
-        signal: AbortSignal.timeout(15000)
-      })
+      const response = await siteFetch('/api/status', {}, 15000)
       const data = await response.json()
       const value = isRecord(data?.data) ? data.data : {}
       money = {
@@ -864,6 +890,8 @@ p{margin:6px 0;color:#b9b9bf}
     return result
   }
 
+  const updater = createUpdater(name, VERSION)
+
   const handler = async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
     if (!isLoopback(req)) {
@@ -1108,12 +1136,34 @@ p{margin:6px 0;color:#b9b9bf}
         } catch {
           target = null
         }
-        if (target === null || target.origin !== SITE) {
+        if (target === null || !SITE_ORIGINS.includes(target.origin)) {
           sendJson(res, 400, { ok: false, error: '只允许打开本站页面' })
           return
         }
         openExternal(target.href)
         sendJson(res, 200, { ok: true })
+        return
+      }
+
+      // ── self-update ──────────────────────────────────────────────────────
+      if (route === '/update/state' && req.method === 'GET') {
+        // `?force=1` re-reads the manifest now; used by the page's manual check.
+        const check = await updater.check(url.searchParams.get('force') === '1').catch((error) => ({ error: String(error?.message ?? error) }))
+        sendJson(res, 200, {
+          ok: true,
+          version: VERSION,
+          latest: check.latest ?? null,
+          available: updater.available(),
+          error: check.error ?? '',
+          cached: check.cached === true
+        })
+        return
+      }
+
+      if (route === '/update/install' && req.method === 'POST') {
+        await readJsonBody(req)
+        const result = await updater.update(ctx.get('pluginManager'))
+        sendJson(res, result.ok ? 200 : 400, { ok: result.ok, ...result })
         return
       }
 
@@ -1132,6 +1182,14 @@ p{margin:6px 0;color:#b9b9bf}
       }),
     'dsh-zhilian-api: management API'
   )
+
+  // One manifest read a day, off the request path. The install itself only
+  // runs when the user asks for it from the page.
+  const updateTimer = setInterval(() => {
+    void updater.check().catch(() => {})
+  }, 6 * 60 * 60 * 1000)
+  updateTimer.unref?.()
+  void updater.check().catch(() => {})
 
   // Warm the public catalog and money metadata; failures stay silent and the
   // page retries on its own first load.
