@@ -1,12 +1,12 @@
 {
   "name": "dsh-zhilian-api",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": true,
   "type": "module",
-  "description": "One-click site authorization for DeepSeek Harness: authorize your zhilian account, mint per-group keys, and register protocol-correct provider routes (GPT-style to responses, Claude-style to messages, others to chat).",
+  "description": "Model gateway setup for DeepSeek Harness: join the default site with one-click authorization and per-group keys, or any compatible site by its address and an existing key; routes are split by protocol family (GPT-style to responses, Claude-style to messages, others to chat).",
   "meta": {
     "title": "智连API",
-    "description": "侧栏「智连API」面板一键授权网站账号、按分组创建/复用专用 Key、自动按模型家族选择对应协议（Responses / Messages / Chat），页底提供充值与生图、视频等工具入口；没有面板插槽的宿主仍走设置页。"
+    "description": "侧栏「智连API」面板：默认一键授权智连API 账号、按分组创建/复用专用 Key；也可填写其他兼容站点的地址和 Key 直接接入，无需登录。模型按协议家族自动分流（Responses / Messages / Chat），手机或远程可用授权码完成授权；没有面板插槽的宿主仍走设置页。"
   },
   "exports": {
     ".": "./index.js",
@@ -43,9 +43,12 @@
     "deepseek-harness",
     "dsh",
     "dsh-plugin",
+    "dsh-bundle",
     "deepseek",
     "llm-gateway",
-    "one-click-auth"
+    "new-api",
+    "one-click-auth",
+    "model-provider"
   ],
   "repository": {
     "type": "git",

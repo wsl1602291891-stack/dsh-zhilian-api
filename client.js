@@ -98,6 +98,11 @@ window.__ModuleLoader__.load({
           ? 'var(--dsw-alias-state-error-surface, rgba(198,40,40,.10))'
           : 'var(--dsw-alias-bg-layer-2, rgba(127,127,127,.10))'
       }),
+      field: {
+        width: '100%', boxSizing: 'border-box', padding: '8px 10px', fontSize: '13px',
+        border: '1px solid var(--dsw-alias-border-l3, rgba(127,127,127,.45))', borderRadius: '8px',
+        background: 'transparent', color: 'inherit'
+      },
       kv: { display: 'flex', gap: '18px', flexWrap: 'wrap', fontSize: '13px', lineHeight: '20px' },
       kvItem: { display: 'flex', flexDirection: 'column', gap: '0' },
       kvLabel: { fontSize: '11px', lineHeight: '16px', color: 'var(--dsw-alias-label-tertiary, #666)' },
@@ -235,7 +240,14 @@ window.__ModuleLoader__.load({
       modal: null,
       busy: null,
       notice: null,
-      update: null
+      update: null,
+      // Default-site authorization started without a loopback callback: the
+      // site shows a code and the user pastes it back.
+      useAuthCode: false,
+      authMode: 'browser',
+      authCode: '',
+      // Custom-site form: `{ origin, key, title, open }`.
+      siteForm: { origin: '', key: '', title: '', open: false }
     }
     let snapshot = INITIAL
     const listeners = new Set()
@@ -360,22 +372,24 @@ window.__ModuleLoader__.load({
       if (response.ok !== true) store.set({ notice: { kind: 'error', text: response.error || '打开失败' } })
     }
 
-    /** One-click authorization: create a loopback hand-off, open the site. */
+    /** One-click authorization: create a state, open the site's auth page. */
     async function authorize(runtime, autoConnect) {
       store.set({ busy: 'auth', notice: null })
       try {
         const started = await call('/auth/start', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: '{}'
+          body: JSON.stringify({ mode: stateAuthMode() })
         })
         if (started.ok !== true) throw new Error(started.error || '无法发起授权')
         store.set({
           pendingAuth: true,
           autoConnect,
+          authMode: started.mode || 'browser',
           authUrl: started.url,
           authState: started.state || null,
-          authStartedAt: Date.now()
+          authStartedAt: Date.now(),
+          authCode: ''
         })
         const opened = await call('/open', {
           method: 'POST',
@@ -383,12 +397,17 @@ window.__ModuleLoader__.load({
           body: JSON.stringify({ url: started.url })
         })
         if (opened.ok !== true) throw new Error(opened.error || '无法打开授权页面')
-        store.set({ notice: { kind: 'info', text: '已在浏览器打开授权页；登录后将自动返回并接入。' } })
+        store.set({ notice: { kind: 'info', text: '已打开授权页；登录后将自动返回并接入。' } })
       } catch (error) {
         store.set({ pendingAuth: false, notice: { kind: 'error', text: String(error?.message ?? error) } })
       } finally {
         store.set({ busy: null })
       }
+    }
+
+    /** Which authorization the next click starts: pasted code when selected, else browser. */
+    function stateAuthMode() {
+      return snapshot.useAuthCode === true ? 'code' : 'browser'
     }
 
     /** Mint keys and declare the protocol routes for the selection. */
@@ -447,6 +466,108 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /** Submit the code the user pasted back from the site's authorization page. */
+    async function redeem(runtime) {
+      const code = snapshot.authCode.trim()
+      if (code === '') {
+        store.set({ notice: { kind: 'error', text: '请粘贴授权码' } })
+        return
+      }
+      store.set({ busy: 'auth', notice: null })
+      try {
+        const result = await call('/auth/redeem', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ state: snapshot.authState, code })
+        })
+        if (result.ok !== true) throw new Error(result.error || '授权码无效')
+        store.set({ pendingAuth: false, authState: null, authCode: '', autoConnect: false })
+        await reload()
+        if (snapshot.autoConnect) await connect(runtime, snapshot.selection)
+        store.set({ notice: { kind: 'info', text: '授权成功。' } })
+      } catch (error) {
+        store.set({ notice: { kind: 'error', text: String(error?.message ?? error) } })
+      } finally {
+        store.set({ busy: null })
+      }
+    }
+
+    /** Join a compatible site with its address and a key the user already holds. */
+    async function addSite(runtime) {
+      const form = snapshot.siteForm
+      if (form.origin.trim() === '') {
+        store.set({ notice: { kind: 'error', text: '请输入站点地址' } })
+        return
+      }
+      if (form.key.trim() === '') {
+        store.set({ notice: { kind: 'error', text: '请输入该站点的 API Key' } })
+        return
+      }
+      store.set({ busy: 'site', notice: null })
+      try {
+        const result = await call('/sites/add', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ origin: form.origin, key: form.key, title: form.title })
+        })
+        if (result.ok !== true) throw new Error(result.error || '接入失败')
+        await writeProviders(runtime, result)
+        const name = result.title || result.origin
+        store.set({
+          siteForm: { origin: '', key: '', title: '', open: false },
+          notice: { kind: 'info', text: `已接入 ${name}：${result.modelCount} 个模型，${Object.keys(result.providers || {}).length} 条模型路由。` },
+          data: result.state || snapshot.data
+        })
+        await reload()
+      } catch (error) {
+        store.set({ notice: { kind: 'error', text: String(error?.message ?? error) } })
+      } finally {
+        store.set({ busy: null })
+      }
+    }
+
+    /** Remove a site joined with its own key, together with its routes. */
+    async function removeSite(runtime, id) {
+      store.set({ busy: 'site', notice: null })
+      try {
+        const result = await call('/sites/remove', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ id })
+        })
+        if (result.ok !== true) throw new Error(result.error || '移除失败')
+        await writeProviders(runtime, result)
+        store.set({ data: result.state || snapshot.data })
+        await reload()
+        store.set({ notice: { kind: 'info', text: '已移除该站点及其模型路由。' } })
+      } catch (error) {
+        store.set({ notice: { kind: 'error', text: String(error?.message ?? error) } })
+      } finally {
+        store.set({ busy: null })
+      }
+    }
+
+    /** Re-read one site's model list with its stored key. */
+    async function refreshSite(runtime, id) {
+      store.set({ busy: 'site', notice: null })
+      try {
+        const result = await call('/sites/refresh', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ id })
+        })
+        if (result.ok !== true) throw new Error(result.error || '刷新失败')
+        await writeProviders(runtime, result)
+        store.set({ data: result.state || snapshot.data })
+        await reload()
+        store.set({ notice: { kind: 'info', text: `已更新模型列表：${result.modelCount} 个模型。` } })
+      } catch (error) {
+        store.set({ notice: { kind: 'error', text: String(error?.message ?? error) } })
+      } finally {
+        store.set({ busy: null })
+      }
+    }
+
     /** Poll while the browser flow is in flight; auto-connect when it lands. */
     function useAuthPolling(runtime) {
       const pendingAuth = useSyncExternalStore(store.subscribe, () => snapshot.pendingAuth)
@@ -455,6 +576,8 @@ window.__ModuleLoader__.load({
       const selection = useSyncExternalStore(store.subscribe, () => snapshot.selection)
       useEffect(() => {
         if (!pendingAuth) return undefined
+        // The code flow has nothing to poll: the user pastes the code when ready.
+        if (snapshot.authMode === 'code') return undefined
         let cancelled = false
         const timer = setInterval(async () => {
           if (Date.now() - snapshot.authStartedAt > 10 * 60 * 1000) {
@@ -600,7 +723,7 @@ window.__ModuleLoader__.load({
       }, [setSelection])
 
       if (state.loading && data === null) {
-        return h('div', { style: S.page }, h('p', { style: S.intro }, '正在读取新API 账户与模型目录…'))
+        return h('div', { style: S.page }, h('p', { style: S.intro }, '正在读取账户与模型目录…'))
       }
 
       const groups = Array.isArray(data?.groups) ? data.groups : []
@@ -615,6 +738,7 @@ window.__ModuleLoader__.load({
       const quotaValue = account?.quota ?? user?.quota
       const usedValue = account?.usedQuota ?? user?.usedQuota
       const requestValue = account?.requestCount ?? user?.requestCount
+      const customSites = Array.isArray(data?.customSites) ? data.customSites : []
 
       return h(
         'div',
@@ -644,7 +768,7 @@ window.__ModuleLoader__.load({
             )
           )
         ),
-        h('p', { style: S.intro }, '一键授权本站账号，按分组复用/创建专用 Key；GPT 走 Responses、Claude 走 Messages、其他走 Chat，全部自动判断。'),
+        h('p', { style: S.intro }, '默认接入智连API；也可以填写其他兼容站点的地址和 Key 直接接入。模型按协议自动分流：GPT 走 Responses、Claude 走 Messages、其他走 Chat。'),
 
         state.modal
           ? h(
@@ -734,7 +858,9 @@ window.__ModuleLoader__.load({
                   disabled: state.busy !== null,
                   onClick: () => authorize(runtime, true)
                 },
-                state.pendingAuth ? '等待浏览器授权…' : (user ? '重新授权' : '一键授权')
+                state.pendingAuth
+                  ? (state.authMode === 'code' ? '等待输入授权码…' : '等待浏览器授权…')
+                  : (user ? '重新授权' : '一键授权')
               ),
               state.pendingAuth
                 ? h(
@@ -742,7 +868,7 @@ window.__ModuleLoader__.load({
                     {
                       type: 'button',
                       style: S.button,
-                      onClick: () => store.set({ pendingAuth: false, autoConnect: false, authUrl: null, authState: null })
+                      onClick: () => store.set({ pendingAuth: false, autoConnect: false, authUrl: null, authState: null, authCode: '' })
                     },
                     '取消等待'
                   )
@@ -793,8 +919,38 @@ window.__ModuleLoader__.load({
                   : null
               )
             : h('p', { style: S.muted }, state.pendingAuth
-                ? '已打开浏览器授权页。若未自动打开，请用下面的链接手动打开。'
-                : '点击「一键授权」会在浏览器打开本站授权页；登录后自动回到桌面端完成授权，不需要复制粘贴 Key。'),
+                ? (state.authMode === 'code'
+                    ? '已打开授权页。登录后页面会显示一串授权码，把它粘贴到下面即可完成授权。'
+                    : '已打开浏览器授权页。若未自动打开，请用下面的链接手动打开。')
+                : '点击「一键授权」会打开智连API 的授权页，登录后自动完成授权，不需要复制粘贴 Key。'),
+          state.pendingAuth && state.authMode === 'code'
+            ? h(
+                'div',
+                { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+                h('input', {
+                  type: 'text',
+                  'aria-label': '授权码',
+                  placeholder: '粘贴授权码',
+                  autoComplete: 'off',
+                  autoCapitalize: 'off',
+                  spellCheck: false,
+                  disabled: state.busy === 'auth',
+                  value: state.authCode,
+                  onChange: event => store.set({ authCode: event.target.value }),
+                  style: {
+                    flex: '1 1 220px', minWidth: 0, padding: '6px 10px', fontSize: '13px',
+                    border: '1px solid var(--dsw-alias-border-l3, rgba(127,127,127,.45))', borderRadius: '8px',
+                    background: 'transparent', color: 'inherit'
+                  }
+                }),
+                h('button', {
+                  type: 'button',
+                  style: S.primary,
+                  disabled: state.busy !== null || state.authCode.trim() === '',
+                  onClick: () => redeem(runtime)
+                }, state.busy === 'auth' ? '正在验证…' : '完成授权')
+              )
+            : null,
           state.pendingAuth && state.authUrl
             ? h(
                 'a',
@@ -806,7 +962,19 @@ window.__ModuleLoader__.load({
                 },
                 state.authUrl
               )
-            : null
+            : null,
+          h(
+            'label',
+            { style: { display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', color: 'var(--dsw-alias-label-tertiary, #666)' } },
+            h('input', {
+              type: 'checkbox',
+              style: S.input,
+              checked: state.useAuthCode,
+              disabled: state.pendingAuth || state.busy !== null,
+              onChange: event => store.set({ useAuthCode: event.target.checked })
+            }),
+            '手机或远程使用时，用授权码完成授权'
+          )
         ),
 
         // ── groups ─────────────────────────────────────────────────────────
@@ -894,7 +1062,131 @@ window.__ModuleLoader__.load({
             ),
             h('span', { style: S.chip }, 'POST /v1/chat/completions')
           ),
-          h('p', { style: S.muted }, '本站对每个模型都声明了三种端点，因此按模型名分族才是可靠口径；无需手动切换协议。')
+          h('p', { style: S.muted }, '按模型名分族自动选择协议，无需手动切换。')
+        ),
+
+        // ── other sites ────────────────────────────────────────────────────
+        h(
+          'div',
+          { style: S.card },
+          h(
+            'div',
+            { style: S.cardHead },
+            h('h3', { style: S.cardTitle }, '接入其他站点'),
+            h('span', { style: S.muted }, customSites.length > 0 ? `${customSites.length} 个已接入` : ''),
+            h(
+              'div',
+              { style: S.actions },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  style: state.siteForm.open ? S.button : S.primary,
+                  disabled: state.busy !== null,
+                  onClick: () => store.set(current => ({ siteForm: { ...current.siteForm, open: !current.siteForm.open } }))
+                },
+                state.siteForm.open ? '收起' : '添加站点'
+              )
+            )
+          ),
+          state.siteForm.open
+            ? h(
+                'div',
+                { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+                h('input', {
+                  type: 'text',
+                  'aria-label': '站点地址',
+                  placeholder: '站点地址，如 https://example.com',
+                  autoComplete: 'off',
+                  autoCapitalize: 'off',
+                  spellCheck: false,
+                  disabled: state.busy !== null,
+                  value: state.siteForm.origin,
+                  onChange: event => store.set(current => ({ siteForm: { ...current.siteForm, origin: event.target.value } })),
+                  style: S.field
+                }),
+                h('input', {
+                  type: 'password',
+                  'aria-label': '站点 Key',
+                  placeholder: '该站点的 API Key',
+                  autoComplete: 'off',
+                  spellCheck: false,
+                  disabled: state.busy !== null,
+                  value: state.siteForm.key,
+                  onChange: event => store.set(current => ({ siteForm: { ...current.siteForm, key: event.target.value } })),
+                  style: S.field
+                }),
+                h('input', {
+                  type: 'text',
+                  'aria-label': '显示名称',
+                  placeholder: '显示名称（可选，默认用站点地址）',
+                  autoComplete: 'off',
+                  disabled: state.busy !== null,
+                  value: state.siteForm.title,
+                  onChange: event => store.set(current => ({ siteForm: { ...current.siteForm, title: event.target.value } })),
+                  style: S.field
+                }),
+                h(
+                  'div',
+                  { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      style: S.primary,
+                      disabled: state.busy !== null || state.siteForm.origin.trim() === '' || state.siteForm.key.trim() === '',
+                      onClick: () => addSite(runtime)
+                    },
+                    state.busy === 'site' ? '正在接入…' : '接入'
+                  ),
+                  h('span', { style: S.muted }, 'Key 只保存在本机的 DSH 凭据里，不经过其他服务器。')
+                )
+              )
+            : null,
+          customSites.length > 0
+            ? h(
+                'div',
+                null,
+                customSites.map((site, index) =>
+                  h(
+                    'div',
+                    { key: site.id, style: index === customSites.length - 1 ? { ...S.row, ...S.rowLast } : S.row },
+                    h(
+                      'div',
+                      { style: S.rowMain },
+                      h('div', { style: S.rowTitle }, site.title || site.origin),
+                      h('div', { style: S.rowDesc }, `${site.origin} · ${site.modelCount} 个模型`)
+                    ),
+                    h(
+                      'div',
+                      { style: S.actions },
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          style: S.button,
+                          disabled: state.busy !== null,
+                          onClick: () => refreshSite(runtime, site.id)
+                        },
+                        '刷新模型'
+                      ),
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          style: S.button,
+                          disabled: state.busy !== null,
+                          onClick: () => {
+                            if (window.confirm(`移除 ${site.title || site.origin} 及其模型路由？`)) removeSite(runtime, site.id)
+                          }
+                        },
+                        '移除'
+                      )
+                    )
+                  )
+                )
+              )
+            : h('p', { style: S.muted }, '使用其他兼容站点时，填它的地址和 Key 即可直接接入，不需要登录。')
         ),
 
         // ── connected usage ────────────────────────────────────────────────
@@ -968,7 +1260,7 @@ window.__ModuleLoader__.load({
           h(
             'p',
             { style: S.muted },
-            '建议设为每天或每周：本站模型上新与下架频繁，定期刷新能让模型列表保持最新，又不会频繁打扰站点。选择「从不」则只在你手动点「接入所选分组」时更新。'
+            '只对默认站点生效。建议设为每天或每周：站点模型上新与下架频繁，定期刷新能让模型列表保持最新。选择「从不」则只在你手动点「接入所选分组」时更新。'
           )
         ),
 
@@ -976,7 +1268,7 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { style: S.card },
-          h('div', { style: S.cardHead }, h('h3', { style: S.cardTitle }, '本站功能入口')),
+          h('div', { style: S.cardHead }, h('h3', { style: S.cardTitle }, '智连功能入口')),
           h(
             'div',
             { style: S.grid },

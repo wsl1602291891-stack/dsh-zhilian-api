@@ -4,20 +4,25 @@
  * The settings page (client.js) is the face; this half owns the pieces a
  * browser page cannot do safely:
  *
- *   1. the one-click authorization exchange — the user's browser lands on the
- *      site's `/dsh/` page, which reads the site's HttpOnly refresh cookie,
- *      redirects back to a loopback handoff page, and posts the short-lived
- *      access token here (`/auth/exchange`) — the token never touches disk;
- *   2. per-group key minting — one named token per enabled site group,
- *      reusing an existing token and updating its model scope in place
- *      (a `PUT` is a whole-record replace, so every other field is refilled);
- *   3. the model catalog — `/api/pricing` filtered to text models, split by
+ *   1. the default site, authorized through the browser: the user lands on
+ *      the site's `/dsh/` page, which reads the site's HttpOnly refresh cookie
+ *      and hands the short-lived access token to this host — through a
+ *      loopback handoff page where one can reach it, otherwise as a code
+ *      the user pastes back (phones have no loopback the site can reach).
+ *      The token never touches disk;
+ *   2. any other NewAPI-compatible site, joined by its address and a key the
+ *      user already holds: no login, the key is registered as it is;
+ *   3. per-group key minting on the default site — one named token per
+ *      enabled site group, reusing an existing token and updating its model
+ *      scope in place (a `PUT` is a whole-record replace, so every other
+ *      field is refilled);
+ *   4. the model catalog — `/api/pricing` filtered to text models, split by
  *      protocol family (GPT→responses, Claude→messages, everything else→chat);
- *   4. balance/usage reads and opening the user's own site pages.
+ *   5. balance/usage reads and opening the user's own site pages.
  *
  * Secrets: API keys live in the harness credential plane (`ctx.credentials`),
- * addressed by stable refs (`DSH_NEWAPI_G1`…). Settings store only the ref
- * names, group metadata and the chosen routing. Access tokens are memory-only.
+ * addressed by stable refs. Settings store only the ref names, site
+ * profiles and the chosen routing. Access tokens are memory-only.
  *
  * @module dsh-zhilian-api
  */
@@ -59,6 +64,10 @@ const TOKEN_NAME = 'DSH 桌面 / DeepSeek Harness'
 const STATE_TTL_MS = 10 * 60 * 1000
 const CATALOG_TTL_MS = 10 * 60 * 1000
 const SETTINGS_VERSION = 1
+/** Lifetime of a pasted authorization code (time to switch apps and type it). */
+const CODE_TTL_MS = 15 * 60 * 1000
+/** How long a custom site's model list stays valid before a re-read. */
+const CUSTOM_TTL_MS = 10 * 60 * 1000
 
 /** Footer entries: the user's own site, in the order the page shows them.
  *  2026-12-09: trimmed to the live pages only (audio/motion/write/tryon/forum
@@ -76,10 +85,48 @@ const ENTRIES = [
 
 /** The three protocol families and what each route declares. */
 const ROUTES = [
-  { family: 'gpt', api: 'openai-responses', baseURL: `${SITE}/v1`, title: 'GPT / o 系列 / Codex' },
-  { family: 'claude', api: 'anthropic-messages', baseURL: SITE, title: 'Claude / Anthropic' },
-  { family: 'chat', api: 'openai-completions', baseURL: `${SITE}/v1`, title: '其他全部模型' }
+  { family: 'gpt', api: 'openai-responses', path: '/v1', title: 'GPT / o 系列 / Codex' },
+  { family: 'claude', api: 'anthropic-messages', path: '', title: 'Claude / Anthropic' },
+  { family: 'chat', api: 'openai-completions', path: '/v1', title: '其他全部模型' }
 ]
+
+/** Whether an origin may be used as a site address. Plain http is accepted
+ *  only for a loopback address, where no one else can listen in. */
+export function isAllowedOrigin(origin) {
+  let url
+  try {
+    url = new URL(origin)
+  } catch {
+    return false
+  }
+  if (url.origin !== origin || url.username !== '' || url.password !== '') return false
+  if (url.protocol === 'https:') return true
+  if (url.protocol === 'http:') return url.hostname === '127.0.0.1' || url.hostname === 'localhost' || url.hostname === '[::1]'
+  return false
+}
+
+/** Turn a user-typed address into an origin, or explain what is wrong. */
+export function normalizeOrigin(input) {
+  const raw = String(input ?? '').trim()
+  if (raw === '') throw new Error('请输入站点地址')
+  // A bare host is read as https://; an explicit scheme is kept as typed.
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `https://${raw}`
+  let url
+  try {
+    url = new URL(withScheme)
+  } catch {
+    throw new Error('站点地址格式不正确')
+  }
+  // A key must never travel to a name other than the one typed, so embedded
+  // credentials are refused rather than silently dropped.
+  if (url.username !== '' || url.password !== '') throw new Error('站点地址不能包含用户名或密码')
+  if (!isAllowedOrigin(url.origin)) {
+    throw new Error(url.protocol === 'http:' && !/^(?:127\.0\.0\.1|localhost|\[::1\])$/.test(url.hostname)
+      ? '站点地址需要使用 https://'
+      : '站点地址格式不正确')
+  }
+  return url.origin
+}
 
 // ── small helpers ───────────────────────────────────────────────────────────
 
@@ -107,7 +154,10 @@ function defaultSettings() {
     lastSyncAt: 0,
     // How often the settings page re-syncs models while it is open. Never
     // by default: the user opts in.
-    refreshInterval: 'never'
+    refreshInterval: 'never',
+    // Sites joined with a key the user already holds: id → profile.
+    customSites: {},
+    nextSiteId: 1
   }
 }
 
@@ -215,6 +265,16 @@ function openExternal(url) {
  */
 async function siteFetch(path, init = {}, timeoutMs = 25000) {
   const hosts = [SITES[siteIndex], ...SITES.filter((_, i) => i !== siteIndex)]
+  return fetchFrom(hosts, path, init, timeoutMs, host => {
+    siteIndex = SITES.indexOf(host)
+  })
+}
+
+/** One request against a custom site; it has no second route to fall back to. */
+const customFetch = (origin, path, init = {}, timeoutMs = 25000) =>
+  fetchFrom([origin], path, init, timeoutMs, null)
+
+async function fetchFrom(hosts, path, init, timeoutMs, onFallback) {
   let lastError
   for (const [attempt, host] of hosts.entries()) {
     try {
@@ -224,13 +284,38 @@ async function siteFetch(path, init = {}, timeoutMs = 25000) {
         signal: AbortSignal.timeout(timeoutMs)
       })
       if (response.status >= 500 && attempt === 0) throw new Error(`HTTP ${response.status}`)
-      if (attempt === 1) siteIndex = SITES.indexOf(host)
+      if (attempt > 0 && onFallback !== null) onFallback(host)
       return response
     } catch (error) {
       lastError = error
     }
   }
   throw lastError
+}
+
+/** One JSON request against a custom site; throws with the site's own message. */
+async function customApi(origin, path, options = {}) {
+  const { key, method = 'GET', body } = options
+  const headers = {}
+  if (key) headers.authorization = `Bearer ${key}`
+  if (body !== undefined) headers['content-type'] = 'application/json'
+  const response = await customFetch(origin, path, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body)
+  })
+  let data = null
+  try {
+    data = await response.json()
+  } catch {
+    /* the status carries the failure */
+  }
+  if (!response.ok || !isRecord(data) || data.success === false) {
+    const error = new Error((isRecord(data) && data.message) || `HTTP ${response.status}`)
+    error.status = response.status
+    throw error
+  }
+  return data
 }
 
 /** One JSON request against the site; throws with the site's own message. */
@@ -434,8 +519,9 @@ function familyLabel(family) {
  * @param catalog - output of {@link catalogFor}.
  * @param groupRefs - group name → credential ref.
  * @param groups - selected group names.
+ * @param origin - The site's origin; the default site when omitted.
  */
-export function buildProviders(catalog, groupRefs, groups) {
+export function buildProviders(catalog, groupRefs, groups, origin = SITE) {
   const providers = {}
   const routes = {}
   for (const group of groups) {
@@ -451,7 +537,7 @@ export function buildProviders(catalog, groupRefs, groups) {
         displayName: `智连API · ${group} · ${familyLabel(route.family)}`,
         apiKeyEnv: ref,
         api: route.api,
-        baseURL: route.baseURL,
+        baseURL: `${origin}${route.path}`,
         models: models.map(model => ({
           id: model,
           name: model,
@@ -465,6 +551,61 @@ export function buildProviders(catalog, groupRefs, groups) {
     }
   }
   return { providers, routes }
+}
+
+/**
+ * Provider profile for a site joined with a key the user already holds.
+ * There is one route per protocol family the site's models fall into, all
+ * served by that same key. Ids are stable per site id.
+ * @param siteId - The custom site's id.
+ * @param site - The site profile (`{ origin, title, models }`).
+ * @param ref - The credential ref holding the site key.
+ */
+export function buildCustomProviders(siteId, site, ref) {
+  const providers = {}
+  const routes = {}
+  const slug = String(siteId).replace(/[^a-z0-9]+/gi, '').toLowerCase()
+  if (slug === '') return { providers, routes }
+  const title = typeof site.title === 'string' && site.title !== '' ? site.title : site.origin
+  const byFamily = { gpt: [], claude: [], chat: [] }
+  for (const model of Array.isArray(site.models) ? site.models : []) {
+    const family = familyOf(model)
+    if (!byFamily[family].includes(model)) byFamily[family].push(model)
+  }
+  for (const route of ROUTES) {
+    const models = byFamily[route.family]
+    if (models.length === 0) continue
+    const id = `zhilian-${slug}-${route.family}`
+    providers[id] = {
+      displayName: `${title} · ${familyLabel(route.family)}`,
+      apiKeyEnv: ref,
+      api: route.api,
+      baseURL: `${site.origin}${route.path}`,
+      models: models.map(model => ({
+        id: model,
+        name: model,
+        input: ['text', 'image'],
+        reasoningEfforts: { medium: 'medium', high: 'high', max: 'max' }
+      }))
+    }
+    // Routes are recorded against the site that owns them, so a default-site
+    // connect leaves them alone and removing the site takes exactly these.
+    routes[id] = `custom:${siteId}`
+  }
+  return { providers, routes }
+}
+
+/** The model names one custom site exposes, read with the site key. */
+async function listCustomModels(origin, key) {
+  const response = await customApi(origin, '/v1/models', { key })
+  const items = Array.isArray(response.data) ? response.data : []
+  const names = []
+  for (const item of items) {
+    const name = typeof item?.id === 'string' ? item.id.trim() : ''
+    if (name === '' || MEDIA_WORDS.test(name.toLowerCase()) || VIDEO_WORDS.test(name.toLowerCase())) continue
+    names.push(name)
+  }
+  return [...new Set(names)].sort()
 }
 
 // ── plugin body ─────────────────────────────────────────────────────────────
@@ -604,7 +745,21 @@ export function apply(ctx) {
       routes: settings.routes,
       entries: ENTRIES,
       lastSyncAt: settings.lastSyncAt,
-      refreshInterval: settings.refreshInterval ?? 'never'
+      refreshInterval: settings.refreshInterval ?? 'never',
+      customSites: Object.entries(settings.customSites)
+        .filter(([, site]) => isRecord(site) && isAllowedOrigin(String(site.origin)))
+        .map(([id, site]) => ({
+          id,
+          origin: site.origin,
+          title: typeof site.title === 'string' ? site.title : '',
+          modelCount: Array.isArray(site.models) ? site.models.length : 0,
+          routes: Object.entries(settings.routes)
+            .filter(([, owner]) => owner === `custom:${id}`)
+            .map(([routeId]) => routeId),
+          addedAt: site.addedAt,
+          lastCheckAt: site.lastCheckAt
+        }))
+        .sort((a, b) => Number(a.id) - Number(b.id))
     }
   }
 
@@ -730,8 +885,23 @@ p{margin:6px 0;color:#b9b9bf}
         error: error?.status === 401
           ? '登录已过期，请先在网站登录后重新授权'
           : String(error?.message ?? error)
-      })
+    })
     }
+  }
+
+  /**
+   * Complete an authorization the browser could not hand back: the site shows
+   * the short-lived access token as a code and the user pastes it here. It
+   * finishes the pending state this host issued, like the loopback page does.
+   */
+  const redeemCode = async (state, code) => {
+    const record = typeof state === 'string' ? pending.get(state) : undefined
+    if (record === undefined || record.used) return { ok: false, error: '授权码已使用或已失效，请重新点「一键授权」' }
+    if (record.mode !== 'code') return { ok: false, error: '这次授权不是以授权码方式发起的，请重新点「一键授权」' }
+    // The code is typed by hand and the round trip is slower than a redirect,
+    // so it keeps its own lifetime.
+    if (Date.now() - record.at > CODE_TTL_MS) return { ok: false, error: '授权码已过期，请重新点「一键授权」' }
+    return exchangeToken(state, code)
   }
 
   /** Where one authorization attempt stands: pending, done, failed or unknown. */
@@ -743,7 +913,7 @@ p{margin:6px 0;color:#b9b9bf}
         : { ok: true, authorized: false, failed: true, error: done.error }
     }
     const record = pending.get(state)
-    if (record !== undefined && Date.now() - record.at <= STATE_TTL_MS) {
+    if (record !== undefined && Date.now() - record.at <= (record.mode === 'code' ? CODE_TTL_MS : STATE_TTL_MS)) {
       return { ok: true, authorized: false, waiting: true }
     }
     return { ok: true, authorized: false, failed: true, error: '授权已过期，请重新发起' }
@@ -761,24 +931,37 @@ p{margin:6px 0;color:#b9b9bf}
     resolveAuthPort = resolve
   })
 
-  /** Create one state and the site URL that will land on this local server. */
-  const startAuth = async () => {
-    const port = await authPortReady
-    if (port === null) throw new Error('本机授权回调端口未就绪')
+  /**
+   * Create one state and the site URL that will complete it. A state born for
+   * the loopback page is finished by that page; one born for the pasted code
+   * is finished by `/auth/redeem`. The two are told apart by the port: the
+   * site's page sends the browser to the loopback hand-off when a port is
+   * given, and shows the code instead when it is not.
+   */
+  const startAuth = async (mode = 'browser') => {
     const state = randomBytes(24).toString('base64url')
-    pending.set(state, { at: Date.now(), used: false })
+    const port = mode === 'browser' ? await authPortReady : null
+    if (mode === 'browser' && port === null) {
+      // No listener could be opened; the code path needs no callback at all.
+      mode = 'code'
+    }
+    pending.set(state, { at: Date.now(), used: false, mode })
     for (const [key, value] of pending) {
       if (Date.now() - value.at > STATE_TTL_MS) pending.delete(key)
     }
     for (const [key, value] of finished) {
-      if (Date.now() - value.at > STATE_TTL_MS) finished.delete(key)
+      if (Date.now() - value.at > CODE_TTL_MS) finished.delete(key)
     }
+    const query = mode === 'browser'
+      ? `?state=${encodeURIComponent(state)}&port=${port}`
+      : `?state=${encodeURIComponent(state)}`
     return {
       state,
+      mode,
       // WAF rule: a callback URL in the query string is read as URL-in-URL and
-      // answered 403. Only the port travels; the page rebuilds the loopback
+      // answered 403. Only the port travels; the page rebuilds the
       // callback itself.
-      url: `${SITE}/dsh/?state=${encodeURIComponent(state)}&port=${port}`
+      url: `${SITE}/dsh/${query}`
     }
   }
 
@@ -856,6 +1039,18 @@ p{margin:6px 0;color:#b9b9bf}
     throw lastError
   }
 
+  /** Read one stored key; undefined when it is missing or unreadable. */
+  const storedKey = async (ref) => {
+    if (typeof ref !== 'string') return undefined
+    try {
+      const resolved = await (await credentialService()).resolve(ref)
+      const value = resolved?.value
+      return typeof value === 'string' && value !== '' ? value : undefined
+    } catch {
+      return undefined
+    }
+  }
+
   /** Per-group usage from the stored key (works without a live session). */
   const groupUsage = async (credentials) => {
     const result = []
@@ -926,8 +1121,110 @@ p{margin:6px 0;color:#b9b9bf}
         // The browser callback lives on the plugin's own loopback listener (the
         // hand-off page and the token exchange are served there), so no
         // renderer origin is needed or trusted here.
-        await readJsonBody(req)
-        sendJson(res, 200, { ok: true, ...(await startAuth()) })
+        const body = await readJsonBody(req)
+        sendJson(res, 200, { ok: true, ...(await startAuth(body.mode === 'code' ? 'code' : 'browser')) })
+        return
+      }
+
+      if (route === '/auth/redeem' && req.method === 'POST') {
+        const body = await readJsonBody(req)
+        sendJson(res, 200, await redeemCode(body.state, body.code))
+        return
+      }
+
+      // ── custom sites: join with an address and a key ─────────────────────
+      if (route === '/sites/add' && req.method === 'POST') {
+        const body = await readJsonBody(req)
+        const origin = normalizeOrigin(body.origin)
+        const key = typeof body.key === 'string' ? body.key.trim() : ''
+        if (key === '') throw new Error('请输入该站点的 API Key')
+        // The key is checked against the site before anything is stored: the
+        // model list is the site's own answer to it.
+        const models = await listCustomModels(origin, key)
+        if (models.length === 0) throw new Error('该 Key 没有可用模型，或该站点不是兼容的站点')
+        const credentials = await credentialService()
+        const id = String(settings.nextSiteId)
+        const ref = `DSH_SITE_${id}`
+        await storeKey(credentials, ref, key)
+        settings.nextSiteId += 1
+        settings.customSites[id] = {
+          origin,
+          title: typeof body.title === 'string' ? body.title.trim() : '',
+          models,
+          keyRef: ref,
+          addedAt: Date.now(),
+          lastCheckAt: Date.now()
+        }
+        const site = settings.customSites[id]
+        const built = buildCustomProviders(id, site, ref)
+        const staleRoutes = Object.keys(settings.routes).filter(routeId => settings.routes[routeId] === `custom:${id}`)
+        settings.routes = { ...settings.routes, ...built.routes }
+        writeSettings(settings)
+        sendJson(res, 200, {
+          ok: true,
+          id,
+          origin,
+          title: site.title,
+          modelCount: models.length,
+          providers: built.providers,
+          staleRoutes,
+          state: stateSnapshot()
+        })
+        return
+      }
+
+      if (route === '/sites/remove' && req.method === 'POST') {
+        const body = await readJsonBody(req)
+        const id = typeof body.id === 'string' ? body.id : ''
+        const site = settings.customSites[id]
+        if (!isRecord(site)) {
+          sendJson(res, 404, { ok: false, error: '站点不存在' })
+          return
+        }
+        const credentials = await credentialService()
+        const staleRoutes = Object.keys(settings.routes).filter(routeId => settings.routes[routeId] === `custom:${id}`)
+        delete settings.customSites[id]
+        for (const routeId of staleRoutes) delete settings.routes[routeId]
+        writeSettings(settings)
+        try {
+          await credentials.unset(site.keyRef)
+        } catch {
+          /* a missing key is already gone */
+        }
+        sendJson(res, 200, { ok: true, staleRoutes, state: stateSnapshot() })
+        return
+      }
+
+      if (route === '/sites/refresh' && req.method === 'POST') {
+        const body = await readJsonBody(req)
+        const id = typeof body.id === 'string' ? body.id : ''
+        const site = settings.customSites[id]
+        if (!isRecord(site)) {
+          sendJson(res, 404, { ok: false, error: '站点不存在' })
+          return
+        }
+        const key = await storedKey(site.keyRef)
+        if (typeof key !== 'string' || key === '') {
+          sendJson(res, 400, { ok: false, error: '本地凭据缺失，请移除后重新接入' })
+          return
+        }
+        const models = await listCustomModels(site.origin, key)
+        if (models.length === 0) throw new Error('该 Key 当前没有可用模型')
+        const built = buildCustomProviders(id, { ...site, models }, site.keyRef)
+        const staleRoutes = Object.keys(settings.routes)
+          .filter(routeId => settings.routes[routeId] === `custom:${id}` && built.routes[routeId] === undefined)
+        settings.customSites[id] = { ...site, models, lastCheckAt: Date.now() }
+        settings.routes = { ...settings.routes, ...built.routes }
+        for (const routeId of staleRoutes) delete settings.routes[routeId]
+        writeSettings(settings)
+        sendJson(res, 200, {
+          ok: true,
+          id,
+          modelCount: models.length,
+          providers: built.providers,
+          staleRoutes,
+          state: stateSnapshot()
+        })
         return
       }
 
@@ -1058,8 +1355,13 @@ p{margin:6px 0;color:#b9b9bf}
         }
         const catalog = catalogFor(catalogCache.rows, settings.selection)
         const built = buildProviders(catalog, groupRefs, settings.selection)
-        const staleRoutes = Object.keys(settings.routes).filter(id => built.routes[id] === undefined)
-        settings.routes = built.routes
+        // Routes owned by a custom site are untouched by a default-site connect.
+        const customRoutes = {}
+        for (const [id, owner] of Object.entries(settings.routes)) {
+          if (String(owner).startsWith('custom:')) customRoutes[id] = owner
+        }
+        const staleRoutes = Object.keys(settings.routes).filter(id => built.routes[id] === undefined && !(id in customRoutes))
+        settings.routes = { ...customRoutes, ...built.routes }
         settings.lastSyncAt = Date.now()
         writeSettings(settings)
 
